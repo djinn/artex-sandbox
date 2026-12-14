@@ -1,0 +1,1105 @@
+#!/usr/bin/env bash
+# artex-sandbox — an easy, self-contained wizard for getting started with ARTEX.
+#
+# Runs the published ARTEX images with PostgreSQL, generates all required
+# secrets, optionally configures an LLM provider, waits for a healthy console,
+# and prints the one-time setup token. No local build and no repo checkout of
+# ARTEX is required.
+#
+# Primary usage:
+#   ./artex-sandbox                 interactive first-run wizard
+#   ./artex-sandbox doctor          diagnose prerequisites and health
+#   ./artex-sandbox --help
+set -euo pipefail
+
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+STATE_DIR="${ARTEX_SANDBOX_DIR:-$SCRIPT_DIR}"
+DEFAULT_TAG="0.7.2"
+DEFAULT_PORT="8787"
+DEFAULT_BIND="127.0.0.1"
+PROJECT_NAME="${ARTEX_SANDBOX_PROJECT:-artex-sandbox}"
+
+if [ -t 1 ]; then
+  C_RESET=$'\033[0m'; C_BOLD=$'\033[1m'; C_CYAN=$'\033[36m'; C_GREEN=$'\033[32m'
+  C_YELLOW=$'\033[33m'; C_RED=$'\033[31m'; C_DIM=$'\033[2m'
+else
+  C_RESET=""; C_BOLD=""; C_CYAN=""; C_GREEN=""; C_YELLOW=""; C_RED=""; C_DIM=""
+fi
+
+info() { printf '%s[*]%s %s\n' "$C_CYAN" "$C_RESET" "$*"; }
+ok()   { printf '%s[+]%s %s\n' "$C_GREEN" "$C_RESET" "$*"; }
+warn() { printf '%s[!]%s %s\n' "$C_YELLOW" "$C_RESET" "$*" >&2; }
+die()  { printf '%s[x]%s %s\n' "$C_RED" "$C_RESET" "$*" >&2; exit 1; }
+step() { printf '\n%s==> %s%s\n' "$C_BOLD" "$*" "$C_RESET"; }
+
+# ── options / state ──────────────────────────────────────────────────────────
+CMD=""
+ASSUME_YES=0
+INTERACTIVE=1
+NO_START=0
+NO_OPEN=0
+OPT_PORT=""
+OPT_BIND=""
+OPT_TAG=""
+OPT_LLM=""
+OPT_API_KEY=""
+OPT_MODEL=""
+OPT_BASE_URL=""
+LOG_SERVICE=""
+
+COMPOSE_CMD=()
+COMPOSE_READY=0
+USE_DESKTOP=0
+
+# LLM settings collected by configure_llm / written by write_env.
+LLM_PROVIDER="skip"
+ANTHROPIC_KEY="${ANTHROPIC_API_KEY:-}"
+OPENAI_KEY="${OPENAI_API_KEY:-}"
+LLM_MODEL=""
+LLM_BASE_URL=""
+LLM_PRIVATE_ENDPOINTS=""
+
+usage() {
+  cat <<'EOF'
+artex-sandbox — easy wizard to get started with ARTEX
+
+Usage:
+  ./artex-sandbox [command] [options]
+
+Commands:
+  (none), up, wizard   First-run wizard (or start an existing install)
+  start                Start an existing installation
+  stop                 Stop the stack (keeps all data)
+  restart              Restart the stack
+  status               Show configuration, containers and health
+  logs [service]       Follow stack logs, optionally for one service
+  token                Print the one-time first-run setup token
+  doctor               Check prerequisites, images, containers and health
+  config               Show saved configuration (secrets redacted)
+  upgrade [tag]        Pull a newer ARTEX image tag and recreate the stack
+  reset                Delete containers, volumes, data, keys and .env
+  help                 Show this help
+
+Options:
+  --dir DIR            State directory (default: directory of this script)
+  --port PORT          Console port (default: 8787; proxy uses PORT+1)
+  --bind ADDR          Console bind address (default: 127.0.0.1)
+  --tag TAG            ARTEX image tag (default: 0.7.2; use latest to float)
+  --llm PROVIDER       anthropic | openai | openai-compatible | ollama | skip
+  --api-key KEY        API key for the selected LLM provider
+  --model MODEL        Model name for the selected LLM provider
+  --base-url URL       Base URL for openai-compatible or ollama
+  -y, --yes            Non-interactive: accept defaults, never prompt
+  --no-start           Write configuration only (do not pull or start)
+  --no-open            Do not open the console URL in a browser
+  -h, --help           Show this help
+
+Examples:
+  ./artex-sandbox
+  ./artex-sandbox --yes --port 8787
+  ./artex-sandbox --llm anthropic --api-key sk-ant-... --yes
+  ./artex-sandbox --llm ollama --model llama3.1 --yes
+  ./artex-sandbox doctor
+EOF
+}
+
+while [ "$#" -gt 0 ]; do
+  case "$1" in
+    --dir)
+      [ "$#" -ge 2 ] || die "--dir needs a value"
+      STATE_DIR="$2"; shift 2 ;;
+    --dir=*) STATE_DIR="${1#--dir=}"; shift ;;
+    --port)
+      [ "$#" -ge 2 ] || die "--port needs a value"
+      OPT_PORT="$2"; shift 2 ;;
+    --port=*) OPT_PORT="${1#--port=}"; shift ;;
+    --bind)
+      [ "$#" -ge 2 ] || die "--bind needs a value"
+      OPT_BIND="$2"; shift 2 ;;
+    --bind=*) OPT_BIND="${1#--bind=}"; shift ;;
+    --tag)
+      [ "$#" -ge 2 ] || die "--tag needs a value"
+      OPT_TAG="$2"; shift 2 ;;
+    --tag=*) OPT_TAG="${1#--tag=}"; shift ;;
+    --llm)
+      [ "$#" -ge 2 ] || die "--llm needs a value"
+      OPT_LLM="$2"; shift 2 ;;
+    --llm=*) OPT_LLM="${1#--llm=}"; shift ;;
+    --api-key)
+      [ "$#" -ge 2 ] || die "--api-key needs a value"
+      OPT_API_KEY="$2"; shift 2 ;;
+    --api-key=*) OPT_API_KEY="${1#--api-key=}"; shift ;;
+    --model)
+      [ "$#" -ge 2 ] || die "--model needs a value"
+      OPT_MODEL="$2"; shift 2 ;;
+    --model=*) OPT_MODEL="${1#--model=}"; shift ;;
+    --base-url)
+      [ "$#" -ge 2 ] || die "--base-url needs a value"
+      OPT_BASE_URL="$2"; shift 2 ;;
+    --base-url=*) OPT_BASE_URL="${1#--base-url=}"; shift ;;
+    -y|--yes) ASSUME_YES=1; shift ;;
+    --no-start) NO_START=1; shift ;;
+    --no-open) NO_OPEN=1; shift ;;
+    -h|--help|help) usage; exit 0 ;;
+    up|wizard|start|stop|restart|status|logs|token|doctor|config|upgrade|reset)
+      CMD="$1"; shift ;;
+    -*)
+      die "Unknown option: $1 (try --help)" ;;
+    *)
+      if [ "$CMD" = "logs" ] && [ -z "$LOG_SERVICE" ]; then
+        LOG_SERVICE="$1"; shift
+      elif [ "$CMD" = "upgrade" ] && [ -z "$OPT_TAG" ]; then
+        OPT_TAG="$1"; shift
+      else
+        die "Unknown argument: $1 (try --help)"
+      fi ;;
+  esac
+done
+
+# Expand a leading ~ in --dir (shells only expand an unquoted ~).
+case "$STATE_DIR" in
+  "~") STATE_DIR="$HOME" ;;
+  \~/*) STATE_DIR="$HOME/${STATE_DIR#??}" ;;
+esac
+
+if [ ! -t 0 ] || [ ! -t 1 ] || [ "$ASSUME_YES" = "1" ]; then
+  INTERACTIVE=0
+fi
+
+# ── small helpers ────────────────────────────────────────────────────────────
+ask() { # ask PROMPT DEFAULT -> prints answer
+  local prompt="$1" default="${2:-}" ans=""
+  if [ "$INTERACTIVE" != "1" ]; then
+    printf '%s' "$default"
+    return 0
+  fi
+  if [ -n "$default" ]; then
+    read -rp "$(printf '%s [%s]: ' "$prompt" "$default")" ans || true
+  else
+    read -rp "$(printf '%s: ' "$prompt")" ans || true
+  fi
+  printf '%s' "${ans:-$default}"
+}
+
+ask_secret() { # ask_secret PROMPT -> prints answer
+  local prompt="$1" ans=""
+  if [ "$INTERACTIVE" != "1" ]; then
+    printf ''
+    return 0
+  fi
+  read -rsp "$(printf '%s: ' "$prompt")" ans || true
+  printf '\n' >&2
+  printf '%s' "$ans"
+}
+
+confirm() { # confirm PROMPT DEFAULT(y/n)
+  local q="$1" def="${2:-n}" ans=""
+  if [ "$INTERACTIVE" != "1" ]; then
+    [ "$def" = "y" ]
+    return $?
+  fi
+  read -rp "$(printf '%s [%s]: ' "$q" "$def")" ans || true
+  case "${ans:-$def}" in
+    y|Y|yes|YES) return 0 ;;
+    *) return 1 ;;
+  esac
+}
+
+rand_secret() {
+  if command -v openssl >/dev/null 2>&1; then
+    openssl rand -hex 24
+  else
+    od -An -N24 -tx1 /dev/urandom | tr -d ' \n'
+  fi
+}
+
+get_env() { # get_env KEY
+  local key="$1" file="${2:-$STATE_DIR/.env}" val=""
+  [ -f "$file" ] || return 0
+  val="$(grep -E "^${key}=" "$file" 2>/dev/null | tail -n 1 | cut -d= -f2- || true)"
+  case "$val" in
+    \"*\") val="${val#\"}"; val="${val%\"}" ;;
+  esac
+  printf '%s' "$val"
+}
+
+set_env() { # set_env KEY VALUE
+  local key="$1" value="$2" tmp file="$STATE_DIR/.env"
+  [ -f "$file" ] || die "Missing $file"
+  tmp="$(mktemp "${TMPDIR:-/tmp}/artex-sandbox-env.XXXXXX")"
+  awk -v k="$key" -v v="$value" '
+    $0 ~ "^" k "=" { print k "=" v; found=1; next }
+    { print }
+    END { if (!found) print k "=" v }
+  ' "$file" > "$tmp"
+  chmod 600 "$tmp" 2>/dev/null || true
+  mv "$tmp" "$file"
+}
+
+env_quote() { # env_quote VALUE -> Compose-safe .env value
+  local v="$1"
+  # Compose interpolates $ in .env; double it so a literal dollar survives.
+  v="${v//\$/\$\$}"
+  if [ -z "$v" ]; then
+    printf ''
+    return 0
+  fi
+  case "$v" in
+    *[[:space:]#\"\'\\]*)
+      v="${v//\\/\\\\}"
+      v="${v//\"/\\\"}"
+      printf '"%s"' "$v" ;;
+    *)
+      printf '%s' "$v" ;;
+  esac
+}
+
+validate_tag() {
+  case "$1" in
+    ''|*[!A-Za-z0-9._-]*) die "Invalid image tag: $1 (allowed: letters, digits, '.', '_', '-')" ;;
+  esac
+}
+
+validate_port() {
+  case "$1" in
+    ''|*[!0-9]*) die "Invalid port: $1 (expected a number between 1 and 65535)" ;;
+  esac
+  if [ "$1" -lt 1 ] || [ "$1" -gt 65535 ]; then
+    die "Invalid port: $1 (expected a number between 1 and 65535)"
+  fi
+}
+
+# ── Docker / Compose helpers ─────────────────────────────────────────────────
+detect_compose() {
+  local ver=""
+  if command -v docker >/dev/null 2>&1 && docker compose version >/dev/null 2>&1; then
+    COMPOSE_CMD=(docker compose)
+    COMPOSE_READY=1
+    return 0
+  fi
+  if command -v docker-compose >/dev/null 2>&1; then
+    ver="$(docker-compose --version 2>/dev/null || true)"
+    if [[ "$ver" =~ version[[:space:]]+v?([2-9]|[1-9][0-9]+)\. ]]; then
+      COMPOSE_CMD=(docker-compose)
+      COMPOSE_READY=1
+      return 0
+    fi
+  fi
+  return 1
+}
+
+require_docker() {
+  command -v docker >/dev/null 2>&1 \
+    || die "Docker is not installed. Install Docker Desktop (macOS/Windows) or Docker Engine + Compose v2 (Linux): https://docs.docker.com/get-docker/"
+  detect_compose \
+    || die "Docker Compose v2 was not found. Install the Compose plugin: https://docs.docker.com/compose/install/"
+  docker info >/dev/null 2>&1 \
+    || die "The Docker daemon is not reachable. Start Docker Desktop, or run: sudo systemctl start docker"
+}
+
+detect_desktop() {
+  local os operating_system=""
+  os="$(uname -s 2>/dev/null || echo unknown)"
+  case "$os" in
+    Darwin|MINGW*|MSYS*|CYGWIN*) USE_DESKTOP=1; return 0 ;;
+  esac
+  operating_system="$(docker info --format '{{.OperatingSystem}}' 2>/dev/null || true)"
+  case "$operating_system" in
+    *[Dd]ocker*[Dd]esktop*) USE_DESKTOP=1 ;;
+    *) USE_DESKTOP=0 ;;
+  esac
+}
+
+compose() {
+  local base="$STATE_DIR/docker-compose.yml" desk="$STATE_DIR/docker-compose.desktop.yml"
+  if [ "$USE_DESKTOP" = "1" ]; then
+    "${COMPOSE_CMD[@]}" -p "$PROJECT_NAME" --project-directory "$STATE_DIR" -f "$base" -f "$desk" "$@"
+  else
+    "${COMPOSE_CMD[@]}" -p "$PROJECT_NAME" --project-directory "$STATE_DIR" -f "$base" "$@"
+  fi
+}
+
+load_config() {
+  local v=""
+  [ -f "$STATE_DIR/.env" ] \
+    || die "No installation found in $STATE_DIR (missing .env). Run: ./artex-sandbox"
+  v="$(get_env ARTEX_SANDBOX_DESKTOP)"
+  USE_DESKTOP="${v:-0}"
+}
+
+prepare_state_dir() {
+  mkdir -p "$STATE_DIR"
+  if [ "$STATE_DIR" != "$SCRIPT_DIR" ]; then
+    [ -f "$STATE_DIR/docker-compose.yml" ] \
+      || cp "$SCRIPT_DIR/docker-compose.yml" "$STATE_DIR/docker-compose.yml"
+    [ -f "$STATE_DIR/docker-compose.desktop.yml" ] \
+      || cp "$SCRIPT_DIR/docker-compose.desktop.yml" "$STATE_DIR/docker-compose.desktop.yml"
+  fi
+  [ -f "$STATE_DIR/docker-compose.yml" ] || die "Missing $STATE_DIR/docker-compose.yml"
+}
+
+ensure_data_dirs() {
+  mkdir -p "$STATE_DIR/data" "$STATE_DIR/keys"
+}
+
+port_busy() { # 0 = something is listening
+  local port="$1"
+  if command -v ss >/dev/null 2>&1; then
+    ss -ltn 2>/dev/null | awk -v p=":${port}" '$4 ~ p"$" {found=1} END {exit found ? 0 : 1}' && return 0
+    return 1
+  fi
+  if command -v lsof >/dev/null 2>&1; then
+    lsof -nP -iTCP:"$port" -sTCP:LISTEN >/dev/null 2>&1 && return 0
+    return 1
+  fi
+  if (exec 3<>"/dev/tcp/127.0.0.1/${port}") 2>/dev/null; then
+    exec 3>&- 2>/dev/null || true
+    return 0
+  fi
+  return 1
+}
+
+http_health() { # 0 healthy, 1 unhealthy, 2 cannot check (no curl)
+  local port="$1" host="${2:-127.0.0.1}"
+  if ! command -v curl >/dev/null 2>&1; then
+    return 2
+  fi
+  curl -fsS --max-time 3 "http://${host}:${port}/api/health" 2>/dev/null \
+    | grep -q '"ok"[[:space:]]*:[[:space:]]*true'
+}
+
+health_host() {
+  local bind="${1:-127.0.0.1}"
+  case "$bind" in
+    0.0.0.0|""|::) printf '127.0.0.1' ;;
+    *) printf '%s' "$bind" ;;
+  esac
+}
+
+wait_healthy() { # wait_healthy PORT [TIMEOUT_SECONDS]
+  local port="$1" timeout="${2:-180}" elapsed=0 rc=1 host=""
+  host="$(health_host "$(get_env ARTEX_BIND_ADDR)")"
+  info "Waiting for ARTEX to become healthy (http://${host}:${port}/api/health) ..."
+  while [ "$elapsed" -lt "$timeout" ]; do
+    if http_health "$port" "$host"; then rc=0; else rc=$?; fi
+    if [ "$rc" = "0" ]; then return 0; fi
+    if [ "$rc" = "2" ]; then
+      # No curl on the host: fall back to checking the container is running.
+      if compose ps --status running --services 2>/dev/null | grep -qx artex; then
+        sleep 5
+        return 0
+      fi
+    fi
+    sleep 2
+    elapsed=$((elapsed + 2))
+  done
+  return 1
+}
+
+wait_setup_token() { # wait_setup_token [TRIES]
+  local tries="${1:-10}" i=0 logs="" token=""
+  while [ "$i" -lt "$tries" ]; do
+    logs="$(compose logs --tail=250 artex 2>&1 || true)"
+    token="$(printf '%s\n' "$logs" \
+      | sed -E $'s/\033\\[[0-9;]*m//g' \
+      | grep -E 'Setup token for the /setup page:' \
+      | tail -n 1 \
+      | sed 's/.*Setup token for the \/setup page:[[:space:]]*//' \
+      | tr -d '\r' \
+      | awk '{print $1}' || true)"
+    if [ -n "$token" ]; then
+      printf '%s' "$token"
+      return 0
+    fi
+    sleep 1
+    i=$((i + 1))
+  done
+  return 1
+}
+
+ensure_images() {
+  local tag="" img=""
+  tag="$(get_env ARTEX_IMAGE_TAG)"; tag="${tag:-$DEFAULT_TAG}"
+  for img in "ghcr.io/baarai/artex:${tag}" "ghcr.io/baarai/artex-runner:${tag}" \
+             "ghcr.io/baarai/artex-worker:${tag}" "ghcr.io/baarai/artex-egress-proxy:${tag}"; do
+    if ! docker image inspect "$img" >/dev/null 2>&1; then
+      info "Some ARTEX images are not present locally; pulling tag ${tag} ..."
+      compose --profile build-only pull \
+        || die "Image pull failed. Check network access to ghcr.io (ghcr.io/baarai/artex:${tag}) and retry."
+      return 0
+    fi
+  done
+}
+
+lan_ip() {
+  local ip=""
+  if command -v hostname >/dev/null 2>&1; then
+    ip="$(hostname -I 2>/dev/null | awk '{print $1}' || true)"
+  fi
+  if [ -z "$ip" ] && command -v ipconfig >/dev/null 2>&1; then
+    ip="$(ipconfig getifaddr en0 2>/dev/null || true)"
+  fi
+  if [ -z "$ip" ] && command -v ip >/dev/null 2>&1; then
+    ip="$(ip -4 route get 1.1.1.1 2>/dev/null | awk '{for (i=1; i<=NF; i++) if ($i=="src") {print $(i+1); exit}}' || true)"
+  fi
+  printf '%s' "$ip"
+}
+
+open_url() {
+  local url="$1"
+  [ "$INTERACTIVE" = "1" ] || return 0
+  [ "$NO_OPEN" = "1" ] && return 0
+  case "$(uname -s 2>/dev/null || true)" in
+    Darwin) command -v open >/dev/null 2>&1 && { open "$url" >/dev/null 2>&1 || true; } ;;
+    MINGW*|MSYS*|CYGWIN*) command -v cmd.exe >/dev/null 2>&1 && { cmd.exe /c start "" "$url" >/dev/null 2>&1 || true; } ;;
+    *)
+      if command -v wslview >/dev/null 2>&1; then
+        wslview "$url" >/dev/null 2>&1 || true
+      elif [ -n "${DISPLAY:-}${WAYLAND_DISPLAY:-}" ] && command -v xdg-open >/dev/null 2>&1; then
+        xdg-open "$url" >/dev/null 2>&1 || true
+      fi ;;
+  esac
+}
+
+# ── LLM configuration ────────────────────────────────────────────────────────
+private_endpoint_for_url() {
+  local url="$1" rest="" hostport="" host="" port=""
+  rest="${url#*://}"
+  hostport="${rest%%/*}"
+  case "$hostport" in *@*) hostport="${hostport##*@}" ;; esac
+  host="${hostport%%:*}"
+  case "$hostport" in *:*) port="${hostport##*:}" ;; esac
+  case "$host" in
+    host.docker.internal|localhost|127.0.0.1|10.*|192.168.*|172.1[6-9].*|172.2[0-9].*|172.3[01].*) ;;
+    *) return 0 ;;
+  esac
+  if [ -z "$port" ]; then
+    case "$url" in
+      https://*) port=443 ;;
+      *) port=80 ;;
+    esac
+  fi
+  printf '%s:%s' "$host" "$port"
+}
+
+configure_anthropic() {
+  local key="$OPT_API_KEY" model="$OPT_MODEL"
+  LLM_PROVIDER="anthropic"
+  [ -n "$key" ] || key="${ANTHROPIC_API_KEY:-}"
+  if [ -z "$key" ] && [ "$INTERACTIVE" = "1" ]; then
+    key="$(ask_secret 'Anthropic API key (leave blank to configure in the UI later)')"
+  fi
+  if [ -z "$key" ]; then
+    warn "No Anthropic API key entered; you can add one later in System -> LLM."
+    LLM_PROVIDER="skip"
+    return 0
+  fi
+  if [ -z "$model" ] && [ "$INTERACTIVE" = "1" ]; then
+    model="$(ask 'Anthropic model (blank = ARTEX default)' '')"
+  fi
+  ANTHROPIC_KEY="$key"
+  LLM_MODEL="$model"
+}
+
+configure_openai() {
+  local key="$OPT_API_KEY" model="$OPT_MODEL"
+  LLM_PROVIDER="openai"
+  [ -n "$key" ] || key="${OPENAI_API_KEY:-}"
+  if [ -z "$key" ] && [ "$INTERACTIVE" = "1" ]; then
+    key="$(ask_secret 'OpenAI API key (leave blank to configure in the UI later)')"
+  fi
+  if [ -z "$key" ]; then
+    warn "No OpenAI API key entered; you can add one later in System -> LLM."
+    LLM_PROVIDER="skip"
+    return 0
+  fi
+  if [ -z "$model" ] && [ "$INTERACTIVE" = "1" ]; then
+    model="$(ask 'OpenAI model (blank = ARTEX default)' '')"
+  fi
+  OPENAI_KEY="$key"
+  LLM_MODEL="$model"
+}
+
+configure_openai_compatible() {
+  local base="$OPT_BASE_URL" model="$OPT_MODEL" key="$OPT_API_KEY"
+  LLM_PROVIDER="openai-compatible"
+  if [ -z "$base" ] && [ "$INTERACTIVE" = "1" ]; then
+    base="$(ask 'Base URL (OpenAI-compatible, usually ends in /v1)' 'http://host.docker.internal:11434/v1')"
+  fi
+  if [ -z "$base" ]; then
+    warn "No base URL given; you can configure a model later in System -> LLM."
+    LLM_PROVIDER="skip"
+    return 0
+  fi
+  if [ -z "$model" ] && [ "$INTERACTIVE" = "1" ]; then
+    model="$(ask 'Model name' '')"
+  fi
+  if [ -z "$key" ] && [ "$INTERACTIVE" = "1" ]; then
+    key="$(ask_secret 'API key (leave blank if the endpoint needs none)')"
+  fi
+  OPENAI_KEY="$key"
+  LLM_BASE_URL="$base"
+  LLM_MODEL="$model"
+  LLM_PRIVATE_ENDPOINTS="$(private_endpoint_for_url "$base")"
+}
+
+configure_ollama() {
+  local base="$OPT_BASE_URL" model="$OPT_MODEL" out="" models="" first_model=""
+  LLM_PROVIDER="ollama"
+  if [ -z "$base" ]; then
+    if [ "$INTERACTIVE" = "1" ]; then
+      base="$(ask 'Ollama URL as seen from the ARTEX container' 'http://host.docker.internal:11434/v1')"
+    else
+      base='http://host.docker.internal:11434/v1'
+    fi
+  fi
+  LLM_BASE_URL="$base"
+  LLM_PRIVATE_ENDPOINTS="$(private_endpoint_for_url "$base")"
+  if [ -z "$LLM_PRIVATE_ENDPOINTS" ]; then
+    LLM_PRIVATE_ENDPOINTS='host.docker.internal:11434'
+  fi
+  if command -v curl >/dev/null 2>&1; then
+    out="$(curl -fsS --max-time 2 http://127.0.0.1:11434/api/tags 2>/dev/null || true)"
+    if [ -n "$out" ]; then
+      models="$(printf '%s' "$out" | tr ',' '\n' \
+        | sed -n 's/.*"name"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p' \
+        | head -n 10 || true)"
+      first_model="$(printf '%s\n' "$models" | sed -n '1p')"
+      if [ -n "$models" ]; then
+        info "Found local Ollama models: $(printf '%s' "$models" | tr '\n' ' ')"
+      fi
+    fi
+  fi
+  if [ -z "$model" ]; then
+    if [ "$INTERACTIVE" = "1" ]; then
+      if [ -n "$first_model" ]; then
+        model="$(ask 'Ollama model' "$first_model")"
+      else
+        model="$(ask 'Ollama model' 'llama3.1')"
+      fi
+    else
+      model="${first_model:-llama3.1}"
+    fi
+  fi
+  LLM_MODEL="$model"
+}
+
+configure_llm() {
+  local choice="" def_choice="5"
+  if [ -n "$OPT_LLM" ]; then
+    case "$OPT_LLM" in
+      anthropic|openai|openai-compatible|openai_compatible|ollama|skip) choice="$OPT_LLM" ;;
+      *) die "Unknown --llm value: $OPT_LLM (use anthropic, openai, openai-compatible, ollama or skip)" ;;
+    esac
+  elif [ "$INTERACTIVE" = "1" ]; then
+    step "LLM provider"
+    printf '  1) Anthropic (Claude)\n'
+    printf '  2) OpenAI\n'
+    printf '  3) OpenAI-compatible endpoint (gateway, LM Studio, vLLM, ...)\n'
+    printf '  4) Local Ollama\n'
+    printf '  5) Skip — configure later in the web UI\n'
+    if [ -n "${ANTHROPIC_API_KEY:-}" ]; then def_choice="1"
+    elif [ -n "${OPENAI_API_KEY:-}" ]; then def_choice="2"
+    fi
+    choice="$(ask 'Choose a provider' "$def_choice")"
+  else
+    if [ -n "${ANTHROPIC_API_KEY:-}" ]; then choice="anthropic"
+    elif [ -n "${OPENAI_API_KEY:-}" ]; then choice="openai"
+    else choice="skip"
+    fi
+  fi
+
+  case "$choice" in
+    1|anthropic) configure_anthropic ;;
+    2|openai) configure_openai ;;
+    3|openai-compatible|openai_compatible|compat) configure_openai_compatible ;;
+    4|ollama) configure_ollama ;;
+    5|skip|"") LLM_PROVIDER="skip"; info "Skipping LLM setup — add a provider later in System -> LLM." ;;
+    *) die "Unknown provider choice: $choice" ;;
+  esac
+}
+
+# ── environment file ─────────────────────────────────────────────────────────
+write_env() {
+  local env_file="$STATE_DIR/.env" tmp="" pg_pass="" runner_token=""
+  pg_pass="$(rand_secret)"
+  runner_token="$(rand_secret)"
+  tmp="$(mktemp "${TMPDIR:-/tmp}/artex-sandbox-env.XXXXXX")"
+  chmod 600 "$tmp" 2>/dev/null || true
+  {
+    printf '# Generated by artex-sandbox on %s\n' "$(date -u '+%Y-%m-%dT%H:%M:%SZ' 2>/dev/null || date)"
+    printf '# Re-running the wizard keeps this file; edit values here and run: ./artex-sandbox start\n'
+    printf '\n# Console / networking\n'
+    printf 'ARTEX_BIND_ADDR=%s\n' "$(env_quote "$OPT_BIND")"
+    printf 'ARTEX_HTTP_PORT=%s\n' "$(env_quote "$OPT_PORT")"
+    printf 'ARTEX_PROXY_PORT=%s\n' "$(env_quote "$((OPT_PORT + 1))")"
+    printf '\n# Image and host integration\n'
+    printf 'ARTEX_IMAGE_TAG=%s\n' "$(env_quote "$OPT_TAG")"
+    printf 'ARTEX_SANDBOX_DESKTOP=%s\n' "$USE_DESKTOP"
+    printf '\n# Database\n'
+    printf 'POSTGRES_USER=artex\n'
+    printf 'POSTGRES_PASSWORD=%s\n' "$(env_quote "$pg_pass")"
+    printf 'POSTGRES_DB=artex\n'
+    printf '\n# Shared secret between the panel and the sandbox runner (generated)\n'
+    printf 'ARTEX_RUNNER_TOKEN=%s\n' "$(env_quote "$runner_token")"
+    printf '\n# LLM\n'
+    case "$LLM_PROVIDER" in
+      anthropic)
+        printf 'ANTHROPIC_API_KEY=%s\n' "$(env_quote "$ANTHROPIC_KEY")"
+        printf 'ARTEX_LLM_PROVIDER=anthropic\n' ;;
+      openai)
+        printf 'OPENAI_API_KEY=%s\n' "$(env_quote "$OPENAI_KEY")"
+        printf 'ARTEX_LLM_PROVIDER=openai\n' ;;
+      openai-compatible)
+        printf 'OPENAI_API_KEY=%s\n' "$(env_quote "$OPENAI_KEY")"
+        printf 'ARTEX_LLM_PROVIDER=openai\n' ;;
+      ollama)
+        printf 'ARTEX_LLM_PROVIDER=ollama\n' ;;
+      *)
+        printf '# No provider configured yet. Add one in the web UI (System -> LLM), or set:\n'
+        printf '# ANTHROPIC_API_KEY=\n'
+        printf '# OPENAI_API_KEY=\n'
+        printf '# ARTEX_LLM_PROVIDER=\n' ;;
+    esac
+    if [ "$LLM_PROVIDER" != "skip" ]; then
+      [ -n "$LLM_MODEL" ] && printf 'ARTEX_LLM_MODEL=%s\n' "$(env_quote "$LLM_MODEL")"
+      [ -n "$LLM_BASE_URL" ] && printf 'ARTEX_LLM_BASE_URL=%s\n' "$(env_quote "$LLM_BASE_URL")"
+      [ -n "$LLM_PRIVATE_ENDPOINTS" ] && printf 'ARTEX_LLM_PRIVATE_ENDPOINTS=%s\n' "$(env_quote "$LLM_PRIVATE_ENDPOINTS")"
+    fi
+    printf '\n# Optional extras (see the ARTEX .env.example)\n'
+    printf '# ARTEX_NOISE_PROFILE=balanced\n'
+    printf '# ARTEX_TASK_BUDGET_TOKENS=\n'
+    printf '# ARTEX_SHARED_BROWSER=true\n'
+  } > "$tmp"
+  chmod 600 "$tmp" 2>/dev/null || true
+  mv "$tmp" "$env_file"
+  chmod 600 "$env_file" 2>/dev/null || true
+  ok "Wrote $env_file (secrets generated, permissions 600)"
+}
+
+# ── summary / status ─────────────────────────────────────────────────────────
+print_summary() {
+  local port bind url token="" lan=""
+  port="$(get_env ARTEX_HTTP_PORT)"; port="${port:-$DEFAULT_PORT}"
+  bind="$(get_env ARTEX_BIND_ADDR)"; bind="${bind:-$DEFAULT_BIND}"
+  case "$bind" in
+    127.0.0.1|localhost|0.0.0.0|::|"") url="http://localhost:${port}" ;;
+    *) url="http://${bind}:${port}" ;;
+  esac
+  token="$(wait_setup_token 3 || true)"
+
+  printf '\n%s============================================================%s\n' "$C_GREEN" "$C_RESET"
+  printf '%s  ARTEX sandbox is ready%s\n' "$C_BOLD" "$C_RESET"
+  printf '%s============================================================%s\n' "$C_GREEN" "$C_RESET"
+  printf '  Console:     %s\n' "$url"
+  if [ "$bind" = "0.0.0.0" ]; then
+    lan="$(lan_ip)"
+    if [ -n "$lan" ]; then
+      printf '  LAN URL:     http://%s:%s  (exposed on your network)\n' "$lan" "$port"
+    fi
+  fi
+  if [ -n "$token" ]; then
+    printf '  Setup token: %s   %s(one-time, printed at startup)%s\n' "$C_BOLD$token$C_RESET" "$C_DIM" "$C_RESET"
+  else
+    printf '  Setup token: not found in current logs (the instance may already be initialized).\n'
+    printf '               Get it with: ./artex-sandbox token\n'
+  fi
+  printf '\n  Next steps:\n'
+  printf '    1. Open %s in your browser.\n' "$url"
+  printf '    2. Paste the setup token and choose a password (at least 12 characters).\n'
+  printf '    3. If you have not configured a model yet: System -> LLM (or edit .env and restart).\n'
+  printf '    4. Create a task: give it a target and a goal, then start it.\n'
+  printf '\n  Manage this install from %s:\n' "$STATE_DIR"
+  printf '    ./artex-sandbox status | logs | token | doctor | stop | start | upgrade | reset\n'
+  printf '  Data:   %s/data\n' "$STATE_DIR"
+  printf '  Config: %s/.env\n' "$STATE_DIR"
+  printf '  Docs:   https://github.com/BaaRai/ARTEX\n\n'
+  open_url "$url"
+}
+
+cmd_config() {
+  local desktop="no" port bind tag
+  load_config
+  [ "$USE_DESKTOP" = "1" ] && desktop="yes"
+  port="$(get_env ARTEX_HTTP_PORT)"; port="${port:-$DEFAULT_PORT}"
+  bind="$(get_env ARTEX_BIND_ADDR)"; bind="${bind:-$DEFAULT_BIND}"
+  tag="$(get_env ARTEX_IMAGE_TAG)"; tag="${tag:-$DEFAULT_TAG}"
+  printf '%sARTEX sandbox configuration%s\n' "$C_BOLD" "$C_RESET"
+  printf '  State directory : %s\n' "$STATE_DIR"
+  printf '  Console         : http://localhost:%s  (bind %s)\n' "$port" "$bind"
+  printf '  Proxy port      : %s\n' "$(get_env ARTEX_PROXY_PORT)"
+  printf '  Image tag       : %s\n' "$tag"
+  printf '  Desktop overlay : %s\n' "$desktop"
+  printf '  LLM provider    : %s\n' "$(get_env ARTEX_LLM_PROVIDER)"
+  if [ -n "$(get_env ARTEX_LLM_BASE_URL)" ]; then
+    printf '  LLM base URL    : %s\n' "$(get_env ARTEX_LLM_BASE_URL)"
+  fi
+  if [ -n "$(get_env ARTEX_LLM_MODEL)" ]; then
+    printf '  LLM model       : %s\n' "$(get_env ARTEX_LLM_MODEL)"
+  fi
+  printf '\nSecrets (redacted):\n'
+  local k v
+  for k in POSTGRES_PASSWORD ARTEX_RUNNER_TOKEN ARTEX_SECRET_KEY ANTHROPIC_API_KEY OPENAI_API_KEY; do
+    v="$(get_env "$k")"
+    if [ -n "$v" ]; then
+      printf '  %s=******** (set)\n' "$k"
+    else
+      printf '  %s= (empty)\n' "$k"
+    fi
+  done
+}
+
+cmd_status() {
+  local port="" bind="" host="" rc=2
+  require_docker
+  load_config
+  cmd_config
+  printf '\nContainers:\n'
+  compose ps 2>/dev/null || warn "Could not read container status"
+  port="$(get_env ARTEX_HTTP_PORT)"; port="${port:-$DEFAULT_PORT}"
+  bind="$(get_env ARTEX_BIND_ADDR)"; bind="${bind:-$DEFAULT_BIND}"
+  host="$(health_host "$bind")"
+  if http_health "$port" "$host"; then rc=0; else rc=$?; fi
+  printf '\nHealth:\n'
+  if [ "$rc" = "0" ]; then
+    ok "http://localhost:${port}/api/health is healthy"
+  elif [ "$rc" = "2" ]; then
+    warn "curl not installed; cannot check /api/health"
+  else
+    warn "Console is not answering on http://localhost:${port}/api/health"
+    printf '  Start it with: ./artex-sandbox start\n'
+    printf '  Or view logs:  ./artex-sandbox logs artex\n'
+  fi
+}
+
+cmd_doctor() {
+  local fails=0 tag="" img="" running="" port="" bind="" host="" rc=2 token="" desktop="no"
+  report_ok()   { printf '  %s[ OK ]%s %s\n' "$C_GREEN" "$C_RESET" "$*"; }
+  report_warn() { printf '  %s[WARN]%s %s\n' "$C_YELLOW" "$C_RESET" "$*"; }
+  report_fail() { printf '  %s[FAIL]%s %s\n' "$C_RED" "$C_RESET" "$*"; fails=$((fails + 1)); }
+
+  printf '%sARTEX sandbox doctor%s (state: %s)\n\n' "$C_BOLD" "$C_RESET" "$STATE_DIR"
+
+  if command -v docker >/dev/null 2>&1; then
+    report_ok "docker CLI found"
+  else
+    report_fail "docker CLI not found — install Docker Desktop or Docker Engine: https://docs.docker.com/get-docker/"
+  fi
+  if command -v docker >/dev/null 2>&1 && detect_compose; then
+    report_ok "Docker Compose v2 available"
+  else
+    report_fail "Docker Compose v2 not found — install the Compose plugin: https://docs.docker.com/compose/install/"
+  fi
+  if command -v docker >/dev/null 2>&1 && docker info >/dev/null 2>&1; then
+    report_ok "Docker daemon reachable"
+  else
+    report_fail "Docker daemon not reachable — start Docker Desktop or run: sudo systemctl start docker"
+  fi
+  if command -v curl >/dev/null 2>&1; then
+    report_ok "curl found (used for health checks)"
+  else
+    report_warn "curl not found — health checks fall back to container status"
+  fi
+
+  if [ ! -f "$STATE_DIR/.env" ]; then
+    report_fail "No .env in $STATE_DIR — run the wizard: ./artex-sandbox"
+    printf '\n%s%d check(s) failed.%s\n' "$C_BOLD" "$fails" "$C_RESET"
+    return 1
+  fi
+  report_ok "Configuration file found ($STATE_DIR/.env)"
+  load_config
+
+  if [ -f "$STATE_DIR/docker-compose.yml" ]; then
+    report_ok "Compose file found"
+  else
+    report_fail "Missing $STATE_DIR/docker-compose.yml"
+  fi
+  if [ "$USE_DESKTOP" = "1" ]; then
+    desktop="yes"
+    if [ -f "$STATE_DIR/docker-compose.desktop.yml" ]; then
+      report_ok "Docker Desktop overlay selected"
+    else
+      report_fail "Missing $STATE_DIR/docker-compose.desktop.yml"
+    fi
+  fi
+
+  tag="$(get_env ARTEX_IMAGE_TAG)"; tag="${tag:-$DEFAULT_TAG}"
+  if [ "$COMPOSE_READY" = "1" ] && command -v docker >/dev/null 2>&1; then
+    for img in "ghcr.io/baarai/artex:${tag}" "ghcr.io/baarai/artex-runner:${tag}" \
+               "ghcr.io/baarai/artex-worker:${tag}" "ghcr.io/baarai/artex-egress-proxy:${tag}"; do
+      if docker image inspect "$img" >/dev/null 2>&1; then
+        report_ok "Image present: $img"
+      else
+        report_fail "Image missing: $img — run: ./artex-sandbox start (or upgrade)"
+      fi
+    done
+
+    if docker info >/dev/null 2>&1; then
+      running="$(compose ps --status running --services 2>/dev/null || true)"
+      local svc
+      for svc in postgres artex artex-runner; do
+        if printf '%s\n' "$running" | grep -qx "$svc"; then
+          report_ok "Container running: $svc"
+        else
+          report_fail "Container not running: $svc — run: ./artex-sandbox start"
+        fi
+      done
+    fi
+  fi
+
+  port="$(get_env ARTEX_HTTP_PORT)"; port="${port:-$DEFAULT_PORT}"
+  bind="$(get_env ARTEX_BIND_ADDR)"; bind="${bind:-$DEFAULT_BIND}"
+  host="$(health_host "$bind")"
+  if command -v curl >/dev/null 2>&1; then
+    if http_health "$port" "$host"; then rc=0; else rc=$?; fi
+    if [ "$rc" = "0" ]; then
+      report_ok "Console healthy at http://localhost:${port}/api/health"
+    else
+      report_fail "Console not healthy at http://localhost:${port}/api/health — check: ./artex-sandbox logs artex"
+    fi
+  fi
+
+  if [ "$COMPOSE_READY" = "1" ] && command -v docker >/dev/null 2>&1; then
+    token="$(wait_setup_token 1 2>/dev/null || true)"
+    if [ -n "$token" ]; then
+      report_ok "First-run setup token available (run: ./artex-sandbox token)"
+    else
+      report_ok "No setup token pending (first-run setup already completed, or container not started yet)"
+    fi
+  fi
+
+  printf '\n'
+  if [ "$fails" = "0" ]; then
+    ok "All checks passed. (Desktop overlay: $desktop)"
+    return 0
+  fi
+  printf '%s%d check(s) failed.%s\n' "$C_BOLD" "$fails" "$C_RESET"
+  return 1
+}
+
+# ── commands ─────────────────────────────────────────────────────────────────
+cmd_start() {
+  local port="" rc=2
+  require_docker
+  load_config
+  ensure_data_dirs
+  ensure_images
+  info "Starting ARTEX stack in $STATE_DIR ..."
+  compose up -d || die "Failed to start the stack. Inspect with: ./artex-sandbox logs"
+  port="$(get_env ARTEX_HTTP_PORT)"; port="${port:-$DEFAULT_PORT}"
+  if wait_healthy "$port" 180; then
+    ok "ARTEX is up"
+  else
+    warn "ARTEX did not become healthy in time. Recent logs:"
+    compose ps 2>/dev/null || true
+    compose logs --tail=80 artex 2>&1 || true
+    die "Startup failed. Run ./artex-sandbox doctor for a checklist."
+  fi
+  print_summary
+}
+
+cmd_stop() {
+  require_docker
+  load_config
+  info "Stopping ARTEX stack (data is kept) ..."
+  compose down --remove-orphans
+  ok "Stopped. Start again with: ./artex-sandbox start"
+}
+
+cmd_restart() {
+  local port="" rc=2
+  require_docker
+  load_config
+  info "Restarting ARTEX stack ..."
+  compose restart
+  port="$(get_env ARTEX_HTTP_PORT)"; port="${port:-$DEFAULT_PORT}"
+  wait_healthy "$port" 180 || die "ARTEX did not become healthy after restart. Run: ./artex-sandbox logs artex"
+  ok "ARTEX is healthy again"
+}
+
+cmd_logs() {
+  require_docker
+  load_config
+  if [ -n "$LOG_SERVICE" ]; then
+    compose logs -f --tail=100 "$LOG_SERVICE"
+  else
+    compose logs -f --tail=100
+  fi
+}
+
+cmd_token() {
+  local token=""
+  require_docker
+  load_config
+  token="$(wait_setup_token 3 || true)"
+  if [ -n "$token" ]; then
+    printf '%s\n' "$token"
+    return 0
+  fi
+  info "No first-run setup token is pending (the admin password may already be set)."
+  return 1
+}
+
+cmd_upgrade() {
+  local new_tag="$OPT_TAG" port="" rc=2
+  require_docker
+  load_config
+  if [ -z "$new_tag" ]; then
+    if [ "$INTERACTIVE" = "1" ]; then
+      new_tag="$(ask 'ARTEX image tag to install (e.g. latest or 0.7.2)' 'latest')"
+    else
+      new_tag="latest"
+    fi
+  fi
+  validate_tag "$new_tag"
+  set_env ARTEX_IMAGE_TAG "$new_tag"
+  info "Pulling ARTEX images for tag $new_tag ..."
+  compose --profile build-only pull || die "Image pull failed for tag $new_tag"
+  info "Recreating containers ..."
+  compose up -d --remove-orphans || die "Failed to recreate containers"
+  port="$(get_env ARTEX_HTTP_PORT)"; port="${port:-$DEFAULT_PORT}"
+  if wait_healthy "$port" 180; then
+    ok "Upgraded to $new_tag"
+  else
+    warn "Upgrade applied, but the console is not healthy yet. Check: ./artex-sandbox logs artex"
+  fi
+  print_summary
+}
+
+cmd_reset() {
+  local env_file="$STATE_DIR/.env"
+  load_config
+  warn "This will remove the ARTEX containers, volumes, $STATE_DIR/data, $STATE_DIR/keys and .env."
+  if [ "$INTERACTIVE" = "1" ]; then
+    confirm "Delete everything and start over?" n || die "Reset cancelled"
+  elif [ "$ASSUME_YES" != "1" ]; then
+    die "Refusing to reset non-interactively without --yes"
+  fi
+  if command -v docker >/dev/null 2>&1; then detect_compose || true; fi
+  if [ "$COMPOSE_READY" = "1" ] && docker info >/dev/null 2>&1; then
+    compose down -v --remove-orphans || warn "docker compose down reported an error"
+  else
+    warn "Docker is unavailable; removing local files only"
+  fi
+  case "$STATE_DIR" in
+    ""|"/") die "Refusing to delete unexpected directory: '$STATE_DIR'" ;;
+  esac
+  rm -rf "$STATE_DIR/data" "$STATE_DIR/keys"
+  rm -f "$env_file"
+  ok "Reset complete. Run ./artex-sandbox to start fresh."
+}
+
+cmd_bootstrap() {
+  local port="" proxy_port="" bind="" tag="" rc=2 token=""
+  printf '\n%sARTEX sandbox%s — guided setup\n' "$C_BOLD" "$C_RESET"
+
+  if [ -f "$STATE_DIR/.env" ]; then
+    info "Existing ARTEX sandbox configuration found in $STATE_DIR"
+    load_config
+    if [ "$NO_START" = "1" ]; then
+      cmd_config
+      return 0
+    fi
+    if [ "$INTERACTIVE" = "1" ] && ! confirm "Start the existing stack now?" y; then
+      cmd_status || true
+      return 0
+    fi
+    cmd_start
+    return 0
+  fi
+
+  step "1/4 Checking prerequisites"
+  require_docker
+  ok "Docker and Compose v2 are available"
+  detect_desktop
+  if [ "$USE_DESKTOP" = "1" ]; then
+    info "Docker Desktop detected: will use the named-volume overlay"
+  fi
+
+  step "2/4 Configuration"
+  port="${OPT_PORT:-}"
+  if [ -z "$port" ]; then port="$(ask 'Console port' "$DEFAULT_PORT")"; fi
+  validate_port "$port"
+  proxy_port=$((port + 1))
+  if [ "$proxy_port" -gt 65535 ]; then die "Port $port leaves no room for the proxy port"; fi
+  if [ "$NO_START" != "1" ]; then
+    while port_busy "$port" || port_busy "$proxy_port"; do
+      if [ "$INTERACTIVE" != "1" ]; then
+        die "Port ${port} or ${proxy_port} is already in use. Choose another with --port."
+      fi
+      warn "Port ${port} or ${proxy_port} is already in use."
+      port="$(ask 'Console port' "$((port + 10))")"
+      validate_port "$port"
+      proxy_port=$((port + 1))
+    done
+  fi
+
+  bind="${OPT_BIND:-}"
+  if [ -z "$bind" ]; then
+    bind="$(ask 'Bind address (127.0.0.1 = this machine only, 0.0.0.0 = LAN)' "$DEFAULT_BIND")"
+  fi
+  case "$bind" in
+    127.0.0.1|0.0.0.0|"") [ -n "$bind" ] || bind="$DEFAULT_BIND" ;;
+    *) warn "Binding to ${bind}: make sure a firewall or reverse proxy protects the console." ;;
+  esac
+  if [ "$bind" = "0.0.0.0" ]; then
+    warn "0.0.0.0 exposes the console on your network. The setup token only protects the first-run claim, not the console afterwards."
+  fi
+
+  tag="${OPT_TAG:-}"
+  if [ -z "$tag" ]; then tag="$(ask 'ARTEX image tag (release tag, or latest)' "$DEFAULT_TAG")"; fi
+  validate_tag "$tag"
+
+  configure_llm
+
+  step "3/4 Writing configuration"
+  OPT_PORT="$port"
+  OPT_BIND="$bind"
+  OPT_TAG="$tag"
+  prepare_state_dir
+  write_env
+
+  if [ "$NO_START" = "1" ]; then
+    ok "Configuration written to $STATE_DIR/.env (not started because of --no-start)"
+    printf 'Next: ./artex-sandbox start\n'
+    return 0
+  fi
+
+  step "4/4 Pulling images and starting ARTEX"
+  ensure_data_dirs
+  info "Pulling ARTEX ${tag} images (first run downloads several GB; this can take a while) ..."
+  compose --profile build-only pull \
+    || die "Image pull failed. Check network access to ghcr.io (ghcr.io/baarai/artex:${tag}) and retry."
+  ok "Images pulled"
+
+  compose up -d || die "Failed to start the stack. Inspect with: ./artex-sandbox logs"
+  if wait_healthy "$port" 180; then
+    ok "ARTEX is healthy"
+  else
+    warn "ARTEX did not become healthy in time. Recent logs:"
+    compose ps 2>/dev/null || true
+    compose logs --tail=80 artex 2>&1 || true
+    die "Startup failed. Run ./artex-sandbox doctor for a checklist."
+  fi
+
+  LLM_PROVIDER="$(get_env ARTEX_LLM_PROVIDER)"
+  [ -n "$LLM_PROVIDER" ] || LLM_PROVIDER="skip"
+  print_summary
+}
+
+# ── dispatch ─────────────────────────────────────────────────────────────────
+case "$CMD" in
+  "") cmd_bootstrap ;;
+  up|wizard) cmd_bootstrap ;;
+  start) cmd_start ;;
+  stop) cmd_stop ;;
+  restart) cmd_restart ;;
+  status) cmd_status ;;
+  logs) cmd_logs ;;
+  token) cmd_token ;;
+  doctor) cmd_doctor ;;
+  config) cmd_config ;;
+  upgrade) cmd_upgrade ;;
+  reset) cmd_reset ;;
+  *) usage; exit 1 ;;
+esac

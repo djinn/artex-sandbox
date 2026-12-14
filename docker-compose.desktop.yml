@@ -1,0 +1,15 @@
+# Docker Desktop overlay for artex-sandbox (macOS / Windows / Docker Desktop on Linux).
+#
+# The agent-isolation self-test refuses to start when /app/data and /app/keys are
+# host bind mounts on a VM-backed Docker host (bind mounts are forced world-writable
+# or ignore chown/chmod). This overlay swaps those two mounts for Docker-managed
+# named volumes, keeping isolation enabled. The ./artex-sandbox wizard selects it
+# automatically and records the choice as ARTEX_SANDBOX_DESKTOP=1 in .env.
+services:
+  artex:
+    volumes:
+      - data:/app/data
+      - keys:/app/keys
+volumes:
+  data:
+  keys:

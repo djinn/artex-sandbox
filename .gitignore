@@ -1,0 +1,10 @@
+# Runtime state created by ./artex-sandbox
+.env
+.env.tmp.*
+data/
+keys/
+
+# Logs and OS noise
+*.log
+.DS_Store
+Thumbs.db
