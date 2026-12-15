@@ -403,6 +403,61 @@ runner token and your LLM API key.
 
 ---
 
+## Key ideas to remember (and what a test costs)
+
+The non-negotiables for a meaningful test:
+
+1. **Always pair a vulnerable file with a safe twin.** Detection alone rewards noisy
+   scanners; the safe twin measures false positives. Score each language × class × era
+   cell separately.
+2. **Keep an explicit ground truth** (file, line, class, CWE, severity) — ideally a
+   `manifest.json` — so results can be compared mechanically between scanner versions,
+   models and prompts.
+3. **Pin the scanner image by digest** and record the detections echelon (`--echelon 12`
+   for GSC; `GS005` SQLi is in echelon 2). Unpinned tags make runs incomparable.
+4. **Grant the Worker the scanner MCP server and skill** before starting the task, and
+   state the scan path in the task goal. Default worker visibility has no MCP servers.
+5. **Read verification honestly.** `verified` means a PoC ran and reproduced the bug;
+   `unavailable` means no PoC was attempted (or the sandbox failed) — it is never
+   evidence of safety. A static scan with no PoC recorded yields `unverified` findings
+   with a static-analysis proof basis.
+6. **Run the same task twice** when evaluating reliability: a finding that appears once
+   and not the next time is a nondeterminism problem, not a detection.
+
+### Token and cost budget
+
+A real ARTEX run is an LLM agent loop, so cost scales with **turns and tool calls**, not
+just with source size. From the observed run (7-file Flask+C fixture, DeepSeek
+`deepseek-v4-pro`, full scan + report flow):
+
+| Metric | Observed |
+|---|---|
+| Prompt tokens | ~801,000 |
+| Completion tokens | ~39,000 |
+| Cache reads | ~700,000 |
+| Findings recorded | 7 |
+| Outcome | goal proved, task `done` |
+
+Practical ways to control it:
+
+- **Start with a tiny fixture** (one or two files per class) and a cheap/fast model to
+  validate the pipeline; switch to a stronger model only for the full matrix or for
+  judging weak findings. The provider is just a config change.
+- **Give the goal a precise scan path and deliverable** (e.g. “scan `/data/fixture`
+  with `scan_repo`, record only confirmed findings”). Vague goals cause filesystem
+  wandering and repeated tool discovery, which is where the prompt tokens go.
+- **Avoid redundant runs.** `scan_repo` results are cached in the task context; asking
+  the agent to rescan repeatedly or to verify everything twice inflates cost with no new
+  information.
+- **One fixture per task**, and keep traffic capture off for source-only audits — an
+  attached live target plus capture can multiply tool calls and tokens.
+- **Check token usage after a run** (the task metadata/console reports prompt,
+  completion and cache-read counts) before scaling the corpus, and estimate budget per
+  task × tasks per CI run. Cache reads are billed at a lower rate on most providers, but
+  they are still the bulk of the numbers above.
+
+---
+
 ## Expanding the corpus
 
 Add one vulnerable/safe pair per cell, then repeat the same task with the new fixture path.
