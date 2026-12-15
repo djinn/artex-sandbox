@@ -247,6 +247,12 @@ For ARTEX itself (model setup, sandbox behavior, features, security), see the
 
 ---
 
+## Testing a full scan
+
+For a step-by-step walkthrough from a fresh sandbox to a confirmed vulnerability finding
+(source fixture, GSC SAST over MCP, task run and verification), see
+[TESTING.md](TESTING.md).
+
 ## Development
 
 ```bash
