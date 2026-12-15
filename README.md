@@ -9,6 +9,27 @@ the one-time setup token. No local build, Go/Node toolchain, or ARTEX checkout i
 
 ---
 
+<div align="center">
+
+## Test for SQL injection, XSS, buffer overflows and other security risks
+
+**From `./artex-sandbox` to a confirmed, verified vulnerability finding — step by step.**
+
+Scans your source code for **SQL injection**, **XSS**, **buffer overflows** and other
+security risks. SAST for **modern and legacy code** — **Kotlin, Swift, Rust, Go, C/C++,
+Java, PHP, Python and more**.
+
+**[→ Follow the step-by-step testing guide: TESTING.md](TESTING.md)**
+
+Start the sandbox, mount a deliberately vulnerable fixture, connect a SAST scanner over
+MCP, and run an audit task that records verified findings.
+
+[Scanner evaluation methodology, benchmarks and metrics →](SAST-TESTING.md)
+
+</div>
+
+---
+
 ## Quick start
 
 Requirements:
