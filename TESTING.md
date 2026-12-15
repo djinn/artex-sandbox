@@ -217,6 +217,40 @@ The tool list should include `scan_repo`, `list_detectors`, `list_findings`,
 > The MCP client permits RFC1918 addresses, so the container-to-container address works
 > without extra allow-listing. It refuses loopback/link-local/metadata targets by default.
 
+### 3.3 Make the MCP server reachable to the Worker agent
+
+Registering the server is **not enough**. By default the `worker` agent only sees the
+`api-recon` skill and **no MCP servers**, so the audit task will run with zero GSC tools
+unless you grant visibility:
+
+1. Go to **System → Agents**, open **worker**, and select:
+   - the **MCP** tab → enable the `gsc` server;
+   - the **Skill** tab → add the `gsc-sast` skill (if present in your install) alongside
+     `api-recon`.
+2. Save the agent.
+
+Or do the same through the API:
+
+```bash
+TOKEN=...   # JWT from POST /api/auth/login
+curl -sS -X PUT http://127.0.0.1:8787/api/agents/worker/visibility \
+  -H "Authorization: Bearer $TOKEN" -H 'Content-Type: application/json' \
+  -d '{"mcp":[3],"skill":["api-recon","gsc-sast"]}'   # 3 = MCP server id
+```
+
+Notes from the real run:
+
+- MCP tools are surfaced to the agent as **deferred tools** named
+  `mcp__gsc__scan_repo`, `mcp__gsc__verify_findings`, etc. They do not appear in the
+  worker's direct tool schema; the agent unlocks them with `SearchExtraTools` and calls
+  them with `ExecuteExtraTool`. Expect a little tool-discovery chatter in the activity
+  log — that is normal.
+- If the worker only talks about the filesystem and never scans, check its tool list
+  first: a missing `gsc` visibility is the usual cause.
+- Do **not pause** a task mid-run to “check on it”. Pausing interrupts the worker, and
+  when the planner injects a real-time steering message (`steer_work`) it can briefly
+  block a tool call. Let the task run and watch the log instead.
+
 ---
 
 ## 4. Create and run the audit task
@@ -234,6 +268,10 @@ Go to **Tasks → New task**.
 Leave traffic capture off (the default). Static source findings do not need captured
 HTTP traffic; `report_finding` binding is optional for this case.
 
+> **Goal gate:** ARTEX rejects goals shorter than 80 characters or that do not name a
+> target (a URL, host, IP or filesystem path). The goal above passes because it names
+> `/data/fixture`; for a targetless task include the literal marker `[targetless]`.
+
 Click create, then watch the task progress in the UI, or follow the server log:
 
 ```bash
@@ -250,30 +288,118 @@ MCP tools.
 
 Open the task and check the **Findings** tab. A successful run has:
 
-- findings for the seeded SQL injection, XSS and buffer overflow;
+- findings for the SEEDED classes (SQL injection, XSS, buffer overflow, …);
 - the correct file, line/function, CWE/class and severity on each;
-- a **verified** PoC verdict (not `unavailable`) or an explicit static proof basis with
-  the file:line trace in the evidence;
 - no findings pointing at `safe/` (false positives);
-- the goal proved / task completed, with a report containing the finding summary.
+- the goal proved / task completed, with the evidence recorded via `report_finding`.
 
-Open each finding to confirm the report includes the report sections and the evidence
-that backs it. The exact rule names and severity labels are scanner-defined; what matters
-is the class, location and verification outcome.
+### What a real run produces (and why verification says `unverified`)
+
+The GSC `scan_repo` tool performs **static analysis only** and attaches **no PoC** to its
+findings. When the worker calls `verify_findings` on those candidates, every result comes
+back:
+
+```json
+{"finding_key":"...","error_code":"UNAVAILABLE","reason":"no PoC attached to this finding"}
+```
+
+and `get_poc` returns `NOT_FOUND` (`no deterministic template and none persisted`). That
+is expected for this workflow: it means **no runtime proof was attempted**, not that the
+code is safe.
+
+Findings recorded by the worker therefore look like:
+
+| Field | Value |
+|---|---|
+| `status` | `pending` |
+| `report_state` | `none` |
+| `verification_status` | `unverified` (`no proof traffic bound`) |
+| `evidence` | file + line + GSC rule + finding key, `verify_findings verdict: UNAVAILABLE`, `Proof basis: static-analysis (GSC scan_repo)` |
+| `traffic_count` | `0` |
+
+This is the honest outcome for a source-only audit with no live target. If you want
+runtime `verified` findings, give the task a live target (the vulnerable app from
+`examples/vulnerable-app/` or your own fixture app) and keep traffic capture on so a PoC
+can be attempted — see [SAST-TESTING.md](SAST-TESTING.md) for the verification rubric.
+
+### Observed results for the Flask + C fixture (`examples/vulnerable-app/`)
+
+An ARTEX task (DeepSeek `deepseek-v4-pro`, remote mode over rootless Podman) against
+`examples/vulnerable-app/` mounted at `/data/fixture` produced **7 recorded findings**,
+all 7 seeded bugs, no safe-twin findings:
+
+| # | Severity | Class | CWE | Location | GSC rule |
+|---|---|---|---|---|---|
+| 1 | critical | SQL Injection | CWE-89 | `app.py` 68–69 | `GS005` |
+| 2 | high | Reflected XSS | CWE-79 | `app.py` 89 | `GS020` |
+| 3 | critical | SSTI | CWE-94 | `app.py` 101 | `GS020` |
+| 4 | high | OS Command Injection | CWE-78 | `app.py` 108 | `GS004` |
+| 5 | high | Path Traversal | CWE-22 | `app.py` 118 | `GS037` |
+| 6 | high | Insecure Deserialization (`pickle.loads`) | CWE-502 | `app.py` 131 | `GS037` |
+| 7 | critical | Buffer Overflow (`strcpy`) | CWE-120 | `native/echo.c` 12 | `GS046` |
+
+All 7 were `pending` / `unverified` with static-analysis proof basis, as described
+above. The raw GSC scan (`--echelon 12`) also emits the known false positive
+`GS025-debug_mode_implicit` on `app.run(...)` at `app.py:144` (Flask defaults to
+`debug=False`); the ARTEX worker did not report it. The safe twins (`/user_safe`,
+`/hello_safe`) produced no findings.
+
+The goal was proved with an evidence fact referencing the scan, and the task reached
+`done`. Inference cost for the whole run was roughly 800k prompt tokens, 39k completion
+tokens and 700k cache reads — still modest, but plan for it when sizing a model budget.
 
 ### If the run did not succeed
 
 | Symptom | Check |
 |---|---|
 | No MCP tools in **System → MCP** | `docker logs artex-gsc`; container is on `artex-sandbox_default`; URL is `http://artex-gsc:8001/mcp`; header is `Authorization=Bearer <token>` |
+| MCP server shows tools, but the Worker never scans | **System → Agents → worker → MCP** must include `gsc` (see §3.3); default worker has skill `api-recon` and no MCP. Worker activity will show `mcp_count 0` |
+| Worker keeps exploring the filesystem / “discovering tools” | The MCP tools are deferred (`mcp__gsc__*`) and unlocked via `SearchExtraTools` / `ExecuteExtraTool`; nudging it to call `mcp__gsc__scan_repo` on `/data/fixture` moves it along |
 | `scan_repo` rejects the path | `GSC_ALLOWED_ROOTS=/data`; mount is `...:/data/fixture:ro`; ask the agent to scan `/data/fixture` |
-| Findings have `unavailable` verification | Restart GSC with `--security-opt seccomp=unconfined --security-opt apparmor=unconfined`; check `docker logs artex-gsc` |
+| `scan_repo` misses SQL injection | Run the GSC CLI with `--echelon 12`; `GS005` lives in echelon 2 and default echelons may skip it |
+| All `verify_findings` return `UNAVAILABLE` | Expected when no PoC is attached — check the reason string. `no PoC attached to this finding` means static-only; a sandbox failure shows up as a PoC execution error. Restart GSC with `--security-opt seccomp=unconfined --security-opt apparmor=unconfined` only if PoCs genuinely fail to run |
+| Task paused accidentally, or a `record_fact` was blocked after steering | Pausing interrupts the worker; the planner's `steer_work` hook can reject one tool call. Resume (or let it retry) instead of recreating the task |
+| Task rejected at create | Goal must be ≥80 chars and name a URL/host/IP/path, or include `[targetless]` |
 | Task does nothing or stalls | LLM profile is configured and reachable (**System → LLM** connection test); `./artex-sandbox logs artex` |
 | `No such image` when the task starts | `./artex-sandbox start` (pulls worker/egress images) or `./artex-sandbox upgrade` |
 | Port/TLS/bind issues with the console | `./artex-sandbox doctor` |
 
-Remember: `unavailable` is a sandbox/verification problem, never evidence that the code
-is clean.
+Remember: `unavailable` is never evidence that the code is clean.
+
+---
+
+## Running under rootless Podman (no Docker)
+
+The wizard and the stack work with Podman 5.x if the Docker CLI surface is available.
+The recipe used for the real run:
+
+1. Enable the rootless socket: `systemctl --user start podman.socket`
+   (`unix:///run/user/1000/podman/podman.sock`).
+2. Provide Compose v2: download the official `docker-compose` v2 binary and place a
+   small `docker` shim on `PATH` that sets `DOCKER_HOST` to the Podman socket, forwards
+   `docker compose` to the Compose binary, and maps `docker info`/`docker image inspect`
+   onto `podman`. The wizard only accepts a real Compose v2 (`docker compose` or
+   `docker-compose` v2+); the distro `compose` package (Run-Mailcap) does not qualify.
+3. Pull short-name images with the full registry prefix when pinning digests, e.g.
+   `docker.io/library/postgres:16-alpine@sha256:...`; otherwise Podman rejects
+   `postgres@sha256:...` with “short-name did not resolve”.
+4. In the state directory's `.env` (generated by the wizard), point ARTEX at Podman:
+
+   ```bash
+   ARTEX_DOCKER_SOCK=/run/user/1000/podman/podman.sock
+   ARTEX_HOST_WORKSPACE_ROOT=<state-dir>/data/tasks
+   ARTEX_HOST_AUDIT_ROOT=<state-dir>/data/egress-audit
+   ```
+
+5. The compose project stays `artex-sandbox` (`ARTEX_SANDBOX_PROJECT`), so networks are
+   `artex-sandbox_default`, `..._runner-net`, `..._capture-net`, `..._egress-net` and
+   containers are `artex-sandbox-artex-1`, etc. Attach the GSC scanner to
+   `artex-sandbox_default` exactly as with Docker.
+6. `./artex-sandbox logs artex` follows the log and will not return; use
+   `podman logs --tail 80 artex-sandbox-artex-1` in scripts.
+
+Keep `podman-state/.env` out of version control — it holds the database password, the
+runner token and your LLM API key.
 
 ---
 
